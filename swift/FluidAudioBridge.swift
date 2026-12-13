@@ -5,6 +5,12 @@ import CryptoKit
 import FluidAudio
 import Darwin
 
+/// Emit a diagnostic to stderr. Embedders write their own output to stdout (WAV bytes from
+/// `synthesize`, transcripts, JSON), so the bridge must never print there.
+func bridgeLog(_ message: String) {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+}
+
 // MARK: - Bridge Class
 
 /// Internal bridge class that wraps FluidAudio
@@ -24,19 +30,19 @@ class FluidAudioBridgeInternal {
     private var diarizerManager: OfflineDiarizerManager?
     private var streamingAsrManager: SlidingWindowAsrManager?
     private var kokoroManager: KokoroAneManager?
+    var cohereModels: CoherePipeline.LoadedModels?
     // Model-path diarization: retain the loaded MLModel (the ~4s-to-load part) keyed by
     // model path so repeated in-process diarize calls skip the reload. Guarded by a lock
     // — the Rust bridge is Send+Sync and may be entered concurrently from multiple threads.
     private let sortformerCacheLock = NSLock()
+    // Keyed by "<modelPath>|<computeUnits>": the same package loaded on different
+    // compute units is a different MLModel, and mixing them silently returns the
+    // caller units it did not ask for.
     private var sortformerModelCache: [String: MLModel] = [:]
-    // Qwen3 types require macOS 15 / iOS 18, so store as Any? and cast at call sites
-    // guarded by `if #available(macOS 15, iOS 18, *)`.
-    private var qwen3AsrManagerStorage: Any?
-    private var qwen3StreamingManagerStorage: Any?
 
     /// Base directory for the models this bridge roots: Parakeet ASR, the KokoroAne chain and
-    /// the compiled-Sortformer cache. `nil` keeps FluidAudio's defaults. VAD, diarization,
-    /// Qwen3 and the pinned English G2P assets still go to the platform locations — see
+    /// the compiled-Sortformer cache. `nil` keeps FluidAudio's defaults. VAD, diarization and
+    /// the pinned English G2P assets still go to the platform locations — see
     /// `FluidAudio::with_models_dir` for why.
     private let modelsRoot: URL?
 
@@ -83,7 +89,7 @@ class FluidAudioBridgeInternal {
         }
     }
 
-    func transcribeFile(_ path: String) throws -> (String, Float, Double, Double, Float) {
+    func transcribeFile(_ path: String) throws -> ASRResult {
         // One-shot transcription: each call starts with a fresh decoder state so
         // results don't leak across utterances. The TDT decoder's LSTM hidden/cell
         // state and `lastToken` would otherwise persist, biasing the next call's
@@ -120,10 +126,10 @@ class FluidAudioBridgeInternal {
             throw BridgeError.noResult
         }
 
-        return (r.text, r.confidence, r.duration, r.processingTime, r.rtfx)
+        return r
     }
 
-    func transcribeSamples(_ samples: [Float]) throws -> (String, Float, Double, Double, Float) {
+    func transcribeSamples(_ samples: [Float]) throws -> ASRResult {
         // See `transcribeFile` for the rationale: fresh decoder state per call.
         guard let manager = asrManager else {
             throw BridgeError.notInitialized
@@ -153,7 +159,7 @@ class FluidAudioBridgeInternal {
             throw BridgeError.noResult
         }
 
-        return (r.text, r.confidence, r.duration, r.processingTime, r.rtfx)
+        return r
     }
 
     func isAsrAvailable() -> Bool {
@@ -193,7 +199,9 @@ class FluidAudioBridgeInternal {
                 // so `--rate` applies correctly (unlike the prior `voiceSpeed:` path).
                 let variant = Self.kokoroVariant(for: lang)
                 let manager = KokoroAneManager(
-                    variant: variant, defaultVoice: defaultVoice, directory: self.modelsRoot,
+                    variant: variant,
+                    defaultVoice: defaultVoice,
+                    directory: self.modelsRoot,
                     computeUnits: KokoroAneComputeUnits(preset: computeUnits))
                 try await manager.initialize(preloadVoices: [defaultVoice])
                 self.kokoroManager = manager
@@ -245,8 +253,61 @@ class FluidAudioBridgeInternal {
         return data
     }
 
+    /// Synthesize `text` and return the chain's raw fp32 samples plus their rate.
+    ///
+    /// `synthesizeDetailed` is `KokoroAneManager.synthesize` one step earlier,
+    /// before the 16-bit WAV wrapper. Since FluidAudio 0.15.7 that wrapper no
+    /// longer peak-normalizes any variant, so the two differ in format, not level.
+    func synthesizeKokoroSamples(text: String, voice: String, speed: Float) throws -> (
+        samples: [Float], sampleRate: Int
+    ) {
+        guard let manager = kokoroManager else {
+            throw BridgeError.notInitialized
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: KokoroAneSynthesisResult?
+        var synthError: Error?
+
+        Task {
+            do {
+                result = try await manager.synthesizeDetailed(
+                    text: text, voice: voice, speed: speed)
+            } catch {
+                synthError = error
+            }
+            semaphore.signal()
+        }
+
+        semaphore.wait()
+
+        if let error = synthError {
+            throw error
+        }
+
+        guard let result = result else {
+            throw BridgeError.noResult
+        }
+
+        return (result.samples, result.sampleRate)
+    }
+
     func isKokoroAvailable() -> Bool {
         return kokoroManager != nil
+    }
+
+    /// The table lives on the Kokoro manager, so this runs after `initializeKokoro`.
+    func setKokoroEnglishLexicon(_ entries: [String: String]) throws {
+        guard let manager = kokoroManager else {
+            throw BridgeError.notInitialized
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        Task {
+            await manager.setEnglishCustomLexicon(entries)
+            semaphore.signal()
+        }
+        semaphore.wait()
     }
 
     func initializeVad(_ threshold: Float) throws {
@@ -416,13 +477,16 @@ class FluidAudioBridgeInternal {
     /// We cache the `MLModel` (thread-safe, expensive to load) and build a fresh
     /// `SortformerModels` per call — `SortformerModels` owns mutable scratch buffers that
     /// must not be shared across concurrent diarizations.
-    private func cachedSortformerModel(modelPath: String) async throws -> MLModel {
-        // Key by raw path: a hit returns with zero filesystem I/O. The content
+    private func cachedSortformerModel(modelPath: String, computeUnits: MLComputeUnits) async throws
+        -> MLModel
+    {
+        // Key by raw path + units: a hit returns with zero filesystem I/O. The content
         // fingerprint (which requires walking the bundle) is computed only on the miss
         // path, inside `compiledModelURL`, to name the on-disk compiled artifact — that
         // disk cache is where content invalidation matters (across processes/versions).
+        let key = "\(modelPath)|\(computeUnits.rawValue)"
         sortformerCacheLock.lock()
-        if let cached = sortformerModelCache[modelPath] {
+        if let cached = sortformerModelCache[key] {
             sortformerCacheLock.unlock()
             return cached
         }
@@ -430,13 +494,13 @@ class FluidAudioBridgeInternal {
 
         let url = try await Self.compiledModelURL(forModelPath: modelPath, root: modelsRoot)
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .all
+        cfg.computeUnits = computeUnits
         let model = try MLModel(contentsOf: url, configuration: cfg)
 
         sortformerCacheLock.lock()
         defer { sortformerCacheLock.unlock() }
-        if let existing = sortformerModelCache[modelPath] { return existing }
-        sortformerModelCache[modelPath] = model
+        if let existing = sortformerModelCache[key] { return existing }
+        sortformerModelCache[key] = model
         return model
     }
 
@@ -448,30 +512,66 @@ class FluidAudioBridgeInternal {
     /// `SortformerNvidiaLow_v2.mlpackage` (fifoLen=188); a mismatched config is a hard
     /// CoreML tensor-shape error at runtime.
     func diarizeFileWithModels(audioPath: String, modelPath: String) throws -> [BridgeDiarizationSegment] {
+        try diarizeFileWithModels(
+            audioPath: audioPath,
+            modelPath: modelPath,
+            computeUnits: .all,
+            cancelToken: nil,
+            onModelReady: nil,
+            progress: nil
+        )
+    }
+
+    /// As above, but reporting per-chunk progress, honouring `cancelToken`, and loading
+    /// the model on `computeUnits`.
+    ///
+    /// `onModelReady` fires once the `MLModel` is loaded and the diarizer initialised,
+    /// which is the boundary between model work (fixed cost, cold ~105 s) and audio work
+    /// (scales with the file): `processComplete` reads and resamples the whole file before
+    /// the first chunk, so without this marker the two are indistinguishable from outside.
+    ///
+    /// Only the `processComplete` loop is interruptible: it polls
+    /// `Task.checkCancellation()` between chunks, so cancelling stops within one chunk
+    /// (~0.1 s). The `MLModel` load ahead of it is a single synchronous CoreML call that
+    /// cannot be interrupted — cold, that is the ~105 s ANE program compile, and a cancel
+    /// arriving during it only takes effect once the load returns.
+    func diarizeFileWithModels(
+        audioPath: String,
+        modelPath: String,
+        computeUnits: MLComputeUnits,
+        cancelToken: DiarizeCancelToken?,
+        onModelReady: (() -> Void)?,
+        progress: SortformerDiarizer.ProgressCallback?
+    ) throws -> [BridgeDiarizationSegment] {
         let semaphore = DispatchSemaphore(value: 0)
         var timeline: DiarizerTimeline?
         var diarizeError: Error?
 
-        Task {
+        let task = Task {
             do {
+                try Task.checkCancellation()
                 let diarizer = SortformerDiarizer(
                     config: SortformerConfig.balancedV2,
                     timelineConfig: DiarizerTimelineConfig.sortformerDefault
                 )
-                let model = try await self.cachedSortformerModel(modelPath: modelPath)
+                let model = try await self.cachedSortformerModel(
+                    modelPath: modelPath, computeUnits: computeUnits)
                 let models = try SortformerModels(config: SortformerConfig.balancedV2, main: model)
                 diarizer.initialize(models: models)
+                onModelReady?()
                 timeline = try diarizer.processComplete(
                     audioFileURL: URL(fileURLWithPath: audioPath),
                     keepingEnrolledSpeakers: nil,
                     finalizeOnCompletion: true,
-                    progressCallback: nil
+                    progressCallback: progress
                 )
             } catch {
                 diarizeError = error
             }
             semaphore.signal()
         }
+        cancelToken?.adopt(task)
+        defer { cancelToken?.release() }
 
         semaphore.wait()
 
@@ -509,7 +609,7 @@ class FluidAudioBridgeInternal {
 
         Task {
             do {
-                _ = try await self.cachedSortformerModel(modelPath: modelPath)
+                _ = try await self.cachedSortformerModel(modelPath: modelPath, computeUnits: .all)
             } catch {
                 compileError = error
             }
@@ -683,253 +783,6 @@ class FluidAudioBridgeInternal {
         return streamingAsrManager != nil
     }
 
-    // MARK: - Qwen3 ASR
-
-    @available(macOS 15, iOS 18, *)
-    func initializeQwen3Asr() throws {
-        let semaphore = DispatchSemaphore(value: 0)
-        var initError: Error?
-
-        Task {
-            do {
-                let manager = Qwen3AsrManager()
-                // Models are auto-downloaded from HuggingFace on first use
-                let modelDir = try await Qwen3AsrModels.download()
-                try await manager.loadModels(from: modelDir)
-                self.qwen3AsrManagerStorage = manager
-            } catch {
-                initError = error
-            }
-            semaphore.signal()
-        }
-
-        semaphore.wait()
-
-        if let error = initError {
-            throw error
-        }
-    }
-
-    @available(macOS 15, iOS 18, *)
-    func qwen3TranscribeSamples(_ samples: [Float], language: String?) throws -> (String, Float, Double, Double, Float) {
-        guard let manager = qwen3AsrManagerStorage as? Qwen3AsrManager else {
-            throw BridgeError.notInitialized
-        }
-
-        let semaphore = DispatchSemaphore(value: 0)
-        var result: String?
-        var transcribeError: Error?
-        var processingTime: Double = 0.0
-
-        Task {
-            do {
-                let startTime = Date()
-                result = try await manager.transcribe(audioSamples: samples, language: language, maxNewTokens: 512)
-                processingTime = Date().timeIntervalSince(startTime)
-            } catch {
-                transcribeError = error
-            }
-            semaphore.signal()
-        }
-
-        semaphore.wait()
-
-        if let error = transcribeError {
-            throw error
-        }
-
-        let duration = Double(samples.count) / 16000.0
-        let rtfx = duration > 0 ? Float(duration / processingTime) : 0.0
-
-        return (result ?? "", 0.0, duration, processingTime, rtfx)
-    }
-
-    @available(macOS 15, iOS 18, *)
-    func qwen3TranscribeFile(_ path: String, language: String?) throws -> (String, Float, Double, Double, Float) {
-        guard qwen3AsrManagerStorage is Qwen3AsrManager else {
-            throw BridgeError.notInitialized
-        }
-
-        let semaphore = DispatchSemaphore(value: 0)
-        var samples: [Float]?
-        var loadError: Error?
-        var duration: Double = 0.0
-
-        Task {
-            do {
-                let url = URL(fileURLWithPath: path)
-                let audioFile = try AVAudioFile(forReading: url)
-                let format = audioFile.processingFormat
-                duration = Double(audioFile.length) / format.sampleRate
-
-                // Convert to 16kHz mono
-                let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
-                let converter = AVAudioConverter(from: format, to: targetFormat)!
-
-                let capacity = UInt32(audioFile.length)
-                let buffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity)!
-
-                var finished = false
-                try converter.convert(to: buffer, error: nil) { _, outStatus in
-                    if finished {
-                        outStatus.pointee = .noDataNow
-                        return nil
-                    }
-
-                    let inputBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity)!
-                    try? audioFile.read(into: inputBuffer)
-
-                    if inputBuffer.frameLength == 0 {
-                        finished = true
-                        outStatus.pointee = .endOfStream
-                        return nil
-                    }
-
-                    outStatus.pointee = .haveData
-                    return inputBuffer
-                }
-
-                let floatPtr = buffer.floatChannelData![0]
-                let samplesArray = Array(UnsafeBufferPointer(start: floatPtr, count: Int(buffer.frameLength)))
-                samples = samplesArray
-            } catch {
-                loadError = error
-            }
-            semaphore.signal()
-        }
-
-        semaphore.wait()
-
-        if let error = loadError {
-            throw error
-        }
-
-        guard let audioSamples = samples else {
-            throw BridgeError.noResult
-        }
-
-        return try qwen3TranscribeSamples(audioSamples, language: language)
-    }
-
-    @available(macOS 15, iOS 18, *)
-    func isQwen3AsrAvailable() -> Bool {
-        return qwen3AsrManagerStorage is Qwen3AsrManager
-    }
-
-    // MARK: - Qwen3 Streaming
-
-    @available(macOS 15, iOS 18, *)
-    func initializeQwen3Streaming() throws {
-        let semaphore = DispatchSemaphore(value: 0)
-        var initError: Error?
-
-        Task {
-            do {
-                let asrManager = Qwen3AsrManager()
-                let modelDir = try await Qwen3AsrModels.download()
-                try await asrManager.loadModels(from: modelDir)
-
-                let streamingManager = Qwen3StreamingManager(asrManager: asrManager)
-                self.qwen3AsrManagerStorage = asrManager
-                self.qwen3StreamingManagerStorage = streamingManager
-            } catch {
-                initError = error
-            }
-            semaphore.signal()
-        }
-
-        semaphore.wait()
-
-        if let error = initError {
-            throw error
-        }
-    }
-
-    @available(macOS 15, iOS 18, *)
-    func qwen3StreamingStart(language: String?, minAudioSeconds: Double, chunkSeconds: Double, maxAudioSeconds: Double) throws {
-        guard let manager = qwen3StreamingManagerStorage as? Qwen3StreamingManager else {
-            throw BridgeError.notInitialized
-        }
-
-        let semaphore = DispatchSemaphore(value: 0)
-
-        Task {
-            let languageEnum = language.flatMap { Qwen3AsrConfig.Language(from: $0) }
-            let config = Qwen3StreamingConfig(
-                minAudioSeconds: minAudioSeconds,
-                chunkSeconds: chunkSeconds,
-                maxAudioSeconds: maxAudioSeconds,
-                language: languageEnum
-            )
-            await manager.configure(config)
-            await manager.reset()
-            semaphore.signal()
-        }
-
-        semaphore.wait()
-    }
-
-    @available(macOS 15, iOS 18, *)
-    func qwen3StreamingFeed(_ samples: [Float]) throws -> String? {
-        guard let manager = qwen3StreamingManagerStorage as? Qwen3StreamingManager else {
-            throw BridgeError.notInitialized
-        }
-
-        let semaphore = DispatchSemaphore(value: 0)
-        var result: Qwen3StreamingResult?
-        var feedError: Error?
-
-        Task {
-            do {
-                result = try await manager.addAudio(samples)
-            } catch {
-                feedError = error
-            }
-            semaphore.signal()
-        }
-
-        semaphore.wait()
-
-        if let error = feedError {
-            throw error
-        }
-
-        return result?.transcript
-    }
-
-    @available(macOS 15, iOS 18, *)
-    func qwen3StreamingFinish() throws -> String {
-        guard let manager = qwen3StreamingManagerStorage as? Qwen3StreamingManager else {
-            throw BridgeError.notInitialized
-        }
-
-        let semaphore = DispatchSemaphore(value: 0)
-        var result: Qwen3StreamingResult?
-        var finishError: Error?
-
-        Task {
-            do {
-                result = try await manager.finish()
-            } catch {
-                finishError = error
-            }
-            semaphore.signal()
-        }
-
-        semaphore.wait()
-
-        if let error = finishError {
-            throw error
-        }
-
-        return result?.transcript ?? ""
-    }
-
-    @available(macOS 15, iOS 18, *)
-    func isQwen3StreamingAvailable() -> Bool {
-        return qwen3StreamingManagerStorage is Qwen3StreamingManager
-    }
-
     // MARK: - VAD processing
 
     /// Returned per-chunk VAD frame data, suitable for flat C arrays.
@@ -1037,8 +890,7 @@ class FluidAudioBridgeInternal {
         sortformerCacheLock.unlock()
         streamingAsrManager = nil
         kokoroManager = nil
-        qwen3AsrManagerStorage = nil
-        qwen3StreamingManagerStorage = nil
+        cohereModels = nil
     }
 }
 
@@ -1049,13 +901,14 @@ enum BridgeError: Error {
 
 // MARK: - C FFI Functions
 
-/// Storage for bridge instances (simple approach - use a single global for now)
-private var globalBridge: FluidAudioBridgeInternal?
+// Each bridge is owned by the caller through the +1 retain `passRetained` hands out and
+// `fluidaudio_bridge_destroy` takes back. There is deliberately no global reference to
+// the most recent bridge: an unsynchronized global written on every create and destroy
+// let two threads release the same bridge, freeing one still in use (#36).
 
 @_cdecl("fluidaudio_bridge_create")
 public func fluidaudio_bridge_create() -> UnsafeMutableRawPointer? {
     let bridge = FluidAudioBridgeInternal()
-    globalBridge = bridge
     return Unmanaged.passRetained(bridge).toOpaque()
 }
 
@@ -1071,7 +924,6 @@ public func fluidaudio_bridge_create_with_models_dir(
         root = URL(fileURLWithPath: path, isDirectory: true)
     }
     let bridge = FluidAudioBridgeInternal(modelsRoot: root)
-    globalBridge = bridge
     return Unmanaged.passRetained(bridge).toOpaque()
 }
 
@@ -1080,9 +932,6 @@ public func fluidaudio_bridge_destroy(_ ptr: UnsafeMutableRawPointer?) {
     guard let ptr = ptr else { return }
     let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeRetainedValue()
     bridge.cleanup()
-    if globalBridge === bridge {
-        globalBridge = nil
-    }
 }
 
 @_cdecl("fluidaudio_initialize_asr")
@@ -1093,7 +942,7 @@ public func fluidaudio_initialize_asr(_ ptr: UnsafeMutableRawPointer?) -> Int32 
         try bridge.initializeAsr()
         return 0
     } catch {
-        print("ASR init error: \(error)")
+        bridgeLog("ASR init error: \(error)")
         return -1
     }
 }
@@ -1114,22 +963,68 @@ public func fluidaudio_transcribe_file(
     let pathString = String(cString: path)
 
     do {
-        let (text, confidence, duration, processingTime, rtfx) = try bridge.transcribeFile(pathString)
-
-        // Allocate and copy text
-        if let outText = outText {
-            let cString = strdup(text)
-            outText.pointee = cString
-        }
-
-        outConfidence?.pointee = confidence
-        outDuration?.pointee = duration
-        outProcessingTime?.pointee = processingTime
-        outRtfx?.pointee = rtfx
-
+        let result = try bridge.transcribeFile(pathString)
+        emitAsrScalars(
+            result,
+            outText: outText,
+            outConfidence: outConfidence,
+            outDuration: outDuration,
+            outProcessingTime: outProcessingTime,
+            outRtfx: outRtfx
+        )
         return 0
     } catch {
-        print("Transcribe error: \(error)")
+        bridgeLog("Transcribe error: \(error)")
+        return -1
+    }
+}
+
+/// As `fluidaudio_transcribe_file`, plus the per-word timings FluidAudio already
+/// computes and this bridge used to discard.
+///
+/// A sibling symbol rather than more out-params on the original: the arity of a
+/// `@_cdecl` export is its ABI, and callers pinned to the old one must keep
+/// linking. `outWords`/`outWordStarts`/`outWordEnds` are parallel arrays of
+/// `outWordCount` entries, freed together by `fluidaudio_free_word_timings`.
+/// A model that returns no token timings yields count 0 and null arrays, which is
+/// not an error — it is how a caller learns this audio produced none.
+@_cdecl("fluidaudio_transcribe_file_with_words")
+public func fluidaudio_transcribe_file_with_words(
+    _ ptr: UnsafeMutableRawPointer?,
+    _ path: UnsafePointer<CChar>?,
+    _ outText: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ outConfidence: UnsafeMutablePointer<Float>?,
+    _ outDuration: UnsafeMutablePointer<Double>?,
+    _ outProcessingTime: UnsafeMutablePointer<Double>?,
+    _ outRtfx: UnsafeMutablePointer<Float>?,
+    _ outWords: UnsafeMutablePointer<UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?>?,
+    _ outWordStarts: UnsafeMutablePointer<UnsafeMutablePointer<Float>?>?,
+    _ outWordEnds: UnsafeMutablePointer<UnsafeMutablePointer<Float>?>?,
+    _ outWordCount: UnsafeMutablePointer<UInt32>?
+) -> Int32 {
+    guard let ptr = ptr, let path = path else { return -1 }
+    let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeUnretainedValue()
+
+    do {
+        let result = try bridge.transcribeFile(String(cString: path))
+        emitAsrScalars(
+            result,
+            outText: outText,
+            outConfidence: outConfidence,
+            outDuration: outDuration,
+            outProcessingTime: outProcessingTime,
+            outRtfx: outRtfx
+        )
+        emitWordTimings(
+            buildWordTimings(from: result.tokenTimings ?? []),
+            outWords: outWords,
+            outStartTimes: outWordStarts,
+            outEndTimes: outWordEnds,
+            outCount: outWordCount
+        )
+        return 0
+    } catch {
+        bridgeLog("Transcribe with words error: \(error)")
         return -1
     }
 }
@@ -1151,24 +1046,137 @@ public func fluidaudio_transcribe_samples(
     let samplesArray = Array(UnsafeBufferPointer(start: samples, count: Int(sampleCount)))
 
     do {
-        let (text, confidence, duration, processingTime, rtfx) = try bridge.transcribeSamples(samplesArray)
-
-        // Allocate and copy text
-        if let outText = outText {
-            let cString = strdup(text)
-            outText.pointee = cString
-        }
-
-        outConfidence?.pointee = confidence
-        outDuration?.pointee = duration
-        outProcessingTime?.pointee = processingTime
-        outRtfx?.pointee = rtfx
-
+        let result = try bridge.transcribeSamples(samplesArray)
+        emitAsrScalars(
+            result,
+            outText: outText,
+            outConfidence: outConfidence,
+            outDuration: outDuration,
+            outProcessingTime: outProcessingTime,
+            outRtfx: outRtfx
+        )
         return 0
     } catch {
-        print("Transcribe samples error: \(error)")
+        bridgeLog("Transcribe samples error: \(error)")
         return -1
     }
+}
+
+/// `fluidaudio_transcribe_samples` with word timings; see
+/// `fluidaudio_transcribe_file_with_words` for the output contract.
+@_cdecl("fluidaudio_transcribe_samples_with_words")
+public func fluidaudio_transcribe_samples_with_words(
+    _ ptr: UnsafeMutableRawPointer?,
+    _ samples: UnsafePointer<Float>?,
+    _ sampleCount: UInt32,
+    _ outText: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ outConfidence: UnsafeMutablePointer<Float>?,
+    _ outDuration: UnsafeMutablePointer<Double>?,
+    _ outProcessingTime: UnsafeMutablePointer<Double>?,
+    _ outRtfx: UnsafeMutablePointer<Float>?,
+    _ outWords: UnsafeMutablePointer<UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?>?,
+    _ outWordStarts: UnsafeMutablePointer<UnsafeMutablePointer<Float>?>?,
+    _ outWordEnds: UnsafeMutablePointer<UnsafeMutablePointer<Float>?>?,
+    _ outWordCount: UnsafeMutablePointer<UInt32>?
+) -> Int32 {
+    guard let ptr = ptr, let samples = samples else { return -1 }
+    let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeUnretainedValue()
+
+    let samplesArray = Array(UnsafeBufferPointer(start: samples, count: Int(sampleCount)))
+
+    do {
+        let result = try bridge.transcribeSamples(samplesArray)
+        emitAsrScalars(
+            result,
+            outText: outText,
+            outConfidence: outConfidence,
+            outDuration: outDuration,
+            outProcessingTime: outProcessingTime,
+            outRtfx: outRtfx
+        )
+        emitWordTimings(
+            buildWordTimings(from: result.tokenTimings ?? []),
+            outWords: outWords,
+            outStartTimes: outWordStarts,
+            outEndTimes: outWordEnds,
+            outCount: outWordCount
+        )
+        return 0
+    } catch {
+        bridgeLog("Transcribe samples with words error: \(error)")
+        return -1
+    }
+}
+
+/// Copy the scalar half of an `ASRResult` into the out-params both transcribe
+/// symbols share. `outText` is `strdup`ed and freed by `fluidaudio_free_string`.
+func emitAsrScalars(
+    _ result: ASRResult,
+    outText: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    outConfidence: UnsafeMutablePointer<Float>?,
+    outDuration: UnsafeMutablePointer<Double>?,
+    outProcessingTime: UnsafeMutablePointer<Double>?,
+    outRtfx: UnsafeMutablePointer<Float>?
+) {
+    outText?.pointee = strdup(result.text)
+    outConfidence?.pointee = result.confidence
+    outDuration?.pointee = result.duration
+    outProcessingTime?.pointee = result.processingTime
+    outRtfx?.pointee = result.rtfx
+}
+
+/// Marshal `[WordTiming]` into parallel C arrays, mirroring
+/// `emitDiarizationSegments`. Times narrow from `TimeInterval` to `Float`: they
+/// are seconds off an 0.08 s frame grid, where f32 has ~7 significant digits.
+func emitWordTimings(
+    _ words: [WordTiming],
+    outWords: UnsafeMutablePointer<UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?>?,
+    outStartTimes: UnsafeMutablePointer<UnsafeMutablePointer<Float>?>?,
+    outEndTimes: UnsafeMutablePointer<UnsafeMutablePointer<Float>?>?,
+    outCount: UnsafeMutablePointer<UInt32>?
+) {
+    let count = words.count
+    outCount?.pointee = UInt32(count)
+
+    if count == 0 {
+        outWords?.pointee = nil
+        outStartTimes?.pointee = nil
+        outEndTimes?.pointee = nil
+        return
+    }
+
+    let texts = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: count)
+    let starts = UnsafeMutablePointer<Float>.allocate(capacity: count)
+    let ends = UnsafeMutablePointer<Float>.allocate(capacity: count)
+
+    for (i, word) in words.enumerated() {
+        texts[i] = strdup(word.word)
+        starts[i] = Float(word.startTime)
+        ends[i] = Float(word.endTime)
+    }
+
+    outWords?.pointee = texts
+    outStartTimes?.pointee = starts
+    outEndTimes?.pointee = ends
+}
+
+/// Free what `fluidaudio_transcribe_*_with_words` handed out. Null-safe, and
+/// `count` must be the one that call reported.
+@_cdecl("fluidaudio_free_word_timings")
+public func fluidaudio_free_word_timings(
+    _ words: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+    _ startTimes: UnsafeMutablePointer<Float>?,
+    _ endTimes: UnsafeMutablePointer<Float>?,
+    _ count: UInt32
+) {
+    if let words = words {
+        for i in 0..<Int(count) {
+            free(words[i])
+        }
+        words.deallocate()
+    }
+    startTimes?.deallocate()
+    endTimes?.deallocate()
 }
 
 @_cdecl("fluidaudio_is_asr_available")
@@ -1188,7 +1196,7 @@ public func fluidaudio_initialize_streaming_asr(_ ptr: UnsafeMutableRawPointer?)
         try bridge.initializeStreamingAsr()
         return 0
     } catch {
-        print("Streaming ASR init error: \(error)")
+        bridgeLog("Streaming ASR init error: \(error)")
         return -1
     }
 }
@@ -1201,7 +1209,7 @@ public func fluidaudio_streaming_asr_start(_ ptr: UnsafeMutableRawPointer?) -> I
         try bridge.streamingAsrStart()
         return 0
     } catch {
-        print("Streaming ASR start error: \(error)")
+        bridgeLog("Streaming ASR start error: \(error)")
         return -1
     }
 }
@@ -1221,7 +1229,7 @@ public func fluidaudio_streaming_asr_feed(
         try bridge.streamingAsrFeed(samplesArray)
         return 0
     } catch {
-        print("Streaming ASR feed error: \(error)")
+        bridgeLog("Streaming ASR feed error: \(error)")
         return -1
     }
 }
@@ -1244,7 +1252,7 @@ public func fluidaudio_streaming_asr_finish(
 
         return 0
     } catch {
-        print("Streaming ASR finish error: \(error)")
+        bridgeLog("Streaming ASR finish error: \(error)")
         return -1
     }
 }
@@ -1279,7 +1287,7 @@ public func fluidaudio_transcribe_file_streaming(
 
         return 0
     } catch {
-        print("Streaming transcribe file error: \(error)")
+        bridgeLog("Streaming transcribe file error: \(error)")
         return -1
     }
 }
@@ -1301,7 +1309,7 @@ public func fluidaudio_initialize_vad(_ ptr: UnsafeMutableRawPointer?, _ thresho
         try bridge.initializeVad(threshold)
         return 0
     } catch {
-        print("VAD init error: \(error)")
+        bridgeLog("VAD init error: \(error)")
         return -1
     }
 }
@@ -1323,7 +1331,7 @@ public func fluidaudio_initialize_diarization(_ ptr: UnsafeMutableRawPointer?, _
         try bridge.initializeDiarization(threshold)
         return 0
     } catch {
-        print("Diarization init error: \(error)")
+        bridgeLog("Diarization init error: \(error)")
         return -1
     }
 }
@@ -1358,7 +1366,7 @@ public func fluidaudio_diarize_file(
         )
         return 0
     } catch {
-        print("Diarize error: \(error)")
+        bridgeLog("Diarize error: \(error)")
         return -1
     }
 }
@@ -1441,252 +1449,6 @@ public func fluidaudio_free_string(_ s: UnsafeMutablePointer<CChar>?) {
     free(s)
 }
 
-// MARK: - Qwen3 ASR FFI
-
-@_cdecl("fluidaudio_initialize_qwen3_asr")
-public func fluidaudio_initialize_qwen3_asr(_ ptr: UnsafeMutableRawPointer?) -> Int32 {
-    guard let ptr = ptr else { return -1 }
-    let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeUnretainedValue()
-
-    if #available(macOS 15, iOS 18, *) {
-        do {
-            try bridge.initializeQwen3Asr()
-            return 0
-        } catch {
-            print("Qwen3 ASR init error: \(error)")
-            return -1
-        }
-    } else {
-        print("Qwen3 ASR requires macOS 15+ or iOS 18+")
-        return -1
-    }
-}
-
-@_cdecl("fluidaudio_qwen3_transcribe_samples")
-public func fluidaudio_qwen3_transcribe_samples(
-    _ ptr: UnsafeMutableRawPointer?,
-    _ samples: UnsafePointer<Float>?,
-    _ sampleCount: UInt32,
-    _ language: UnsafePointer<CChar>?,
-    _ outText: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
-    _ outConfidence: UnsafeMutablePointer<Float>?,
-    _ outDuration: UnsafeMutablePointer<Double>?,
-    _ outProcessingTime: UnsafeMutablePointer<Double>?,
-    _ outRtfx: UnsafeMutablePointer<Float>?
-) -> Int32 {
-    guard let ptr = ptr, let samples = samples else { return -1 }
-    let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeUnretainedValue()
-
-    if #available(macOS 15, iOS 18, *) {
-        let samplesArray = Array(UnsafeBufferPointer(start: samples, count: Int(sampleCount)))
-        let languageString = language.map { String(cString: $0) }
-
-        do {
-            let (text, confidence, duration, processingTime, rtfx) = try bridge.qwen3TranscribeSamples(samplesArray, language: languageString)
-
-            if let outText = outText {
-                let cString = strdup(text)
-                outText.pointee = cString
-            }
-
-            outConfidence?.pointee = confidence
-            outDuration?.pointee = duration
-            outProcessingTime?.pointee = processingTime
-            outRtfx?.pointee = rtfx
-
-            return 0
-        } catch {
-            print("Qwen3 transcribe samples error: \(error)")
-            return -1
-        }
-    } else {
-        print("Qwen3 ASR requires macOS 15+ or iOS 18+")
-        return -1
-    }
-}
-
-@_cdecl("fluidaudio_qwen3_transcribe_file")
-public func fluidaudio_qwen3_transcribe_file(
-    _ ptr: UnsafeMutableRawPointer?,
-    _ path: UnsafePointer<CChar>?,
-    _ language: UnsafePointer<CChar>?,
-    _ outText: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
-    _ outConfidence: UnsafeMutablePointer<Float>?,
-    _ outDuration: UnsafeMutablePointer<Double>?,
-    _ outProcessingTime: UnsafeMutablePointer<Double>?,
-    _ outRtfx: UnsafeMutablePointer<Float>?
-) -> Int32 {
-    guard let ptr = ptr, let path = path else { return -1 }
-    let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeUnretainedValue()
-
-    if #available(macOS 15, iOS 18, *) {
-        let pathString = String(cString: path)
-        let languageString = language.map { String(cString: $0) }
-
-        do {
-            let (text, confidence, duration, processingTime, rtfx) = try bridge.qwen3TranscribeFile(pathString, language: languageString)
-
-            if let outText = outText {
-                let cString = strdup(text)
-                outText.pointee = cString
-            }
-
-            outConfidence?.pointee = confidence
-            outDuration?.pointee = duration
-            outProcessingTime?.pointee = processingTime
-            outRtfx?.pointee = rtfx
-
-            return 0
-        } catch {
-            print("Qwen3 transcribe file error: \(error)")
-            return -1
-        }
-    } else {
-        print("Qwen3 ASR requires macOS 15+ or iOS 18+")
-        return -1
-    }
-}
-
-@_cdecl("fluidaudio_is_qwen3_asr_available")
-public func fluidaudio_is_qwen3_asr_available(_ ptr: UnsafeMutableRawPointer?) -> Int32 {
-    guard let ptr = ptr else { return 0 }
-    let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeUnretainedValue()
-
-    if #available(macOS 15, iOS 18, *) {
-        return bridge.isQwen3AsrAvailable() ? 1 : 0
-    } else {
-        return 0
-    }
-}
-
-// MARK: - Qwen3 Streaming FFI
-
-@_cdecl("fluidaudio_initialize_qwen3_streaming")
-public func fluidaudio_initialize_qwen3_streaming(_ ptr: UnsafeMutableRawPointer?) -> Int32 {
-    guard let ptr = ptr else { return -1 }
-    let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeUnretainedValue()
-
-    if #available(macOS 15, iOS 18, *) {
-        do {
-            try bridge.initializeQwen3Streaming()
-            return 0
-        } catch {
-            print("Qwen3 Streaming init error: \(error)")
-            return -1
-        }
-    } else {
-        print("Qwen3 Streaming requires macOS 15+ or iOS 18+")
-        return -1
-    }
-}
-
-@_cdecl("fluidaudio_qwen3_streaming_start")
-public func fluidaudio_qwen3_streaming_start(
-    _ ptr: UnsafeMutableRawPointer?,
-    _ language: UnsafePointer<CChar>?,
-    _ minAudioSeconds: Double,
-    _ chunkSeconds: Double,
-    _ maxAudioSeconds: Double
-) -> Int32 {
-    guard let ptr = ptr else { return -1 }
-    let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeUnretainedValue()
-
-    if #available(macOS 15, iOS 18, *) {
-        let languageString = language.map { String(cString: $0) }
-
-        do {
-            try bridge.qwen3StreamingStart(
-                language: languageString,
-                minAudioSeconds: minAudioSeconds,
-                chunkSeconds: chunkSeconds,
-                maxAudioSeconds: maxAudioSeconds
-            )
-            return 0
-        } catch {
-            print("Qwen3 Streaming start error: \(error)")
-            return -1
-        }
-    } else {
-        print("Qwen3 Streaming requires macOS 15+ or iOS 18+")
-        return -1
-    }
-}
-
-@_cdecl("fluidaudio_qwen3_streaming_feed")
-public func fluidaudio_qwen3_streaming_feed(
-    _ ptr: UnsafeMutableRawPointer?,
-    _ samples: UnsafePointer<Float>?,
-    _ count: UInt32,
-    _ outPartialText: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
-) -> Int32 {
-    guard let ptr = ptr, let samples = samples else { return -1 }
-    let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeUnretainedValue()
-
-    if #available(macOS 15, iOS 18, *) {
-        let samplesArray = Array(UnsafeBufferPointer(start: samples, count: Int(count)))
-
-        do {
-            let partialText = try bridge.qwen3StreamingFeed(samplesArray)
-
-            if let outPartialText = outPartialText {
-                if let text = partialText {
-                    outPartialText.pointee = strdup(text)
-                } else {
-                    outPartialText.pointee = nil
-                }
-            }
-
-            return 0
-        } catch {
-            print("Qwen3 Streaming feed error: \(error)")
-            return -1
-        }
-    } else {
-        print("Qwen3 Streaming requires macOS 15+ or iOS 18+")
-        return -1
-    }
-}
-
-@_cdecl("fluidaudio_qwen3_streaming_finish")
-public func fluidaudio_qwen3_streaming_finish(
-    _ ptr: UnsafeMutableRawPointer?,
-    _ outText: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
-) -> Int32 {
-    guard let ptr = ptr else { return -1 }
-    let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeUnretainedValue()
-
-    if #available(macOS 15, iOS 18, *) {
-        do {
-            let text = try bridge.qwen3StreamingFinish()
-
-            if let outText = outText {
-                let cString = strdup(text)
-                outText.pointee = cString
-            }
-
-            return 0
-        } catch {
-            print("Qwen3 Streaming finish error: \(error)")
-            return -1
-        }
-    } else {
-        print("Qwen3 Streaming requires macOS 15+ or iOS 18+")
-        return -1
-    }
-}
-
-@_cdecl("fluidaudio_is_qwen3_streaming_available")
-public func fluidaudio_is_qwen3_streaming_available(_ ptr: UnsafeMutableRawPointer?) -> Int32 {
-    guard let ptr = ptr else { return 0 }
-    let bridge = Unmanaged<FluidAudioBridgeInternal>.fromOpaque(ptr).takeUnretainedValue()
-
-    if #available(macOS 15, iOS 18, *) {
-        return bridge.isQwen3StreamingAvailable() ? 1 : 0
-    } else {
-        return 0
-    }
-}
-
 // MARK: - System Info (extended)
 
 @_cdecl("fluidaudio_is_intel_mac")
@@ -1724,7 +1486,7 @@ public func fluidaudio_vad_process_file(
         )
         return 0
     } catch {
-        print("VAD process file error: \(error)")
+        bridgeLog("VAD process file error: \(error)")
         return -1
     }
 }
@@ -1757,7 +1519,7 @@ public func fluidaudio_vad_process_samples(
         )
         return 0
     } catch {
-        print("VAD process samples error: \(error)")
+        bridgeLog("VAD process samples error: \(error)")
         return -1
     }
 }

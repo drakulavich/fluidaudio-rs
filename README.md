@@ -9,10 +9,7 @@ Rust bindings for [FluidAudio](https://github.com/FluidInference/FluidAudio) - a
     - Regular ASR for maximum accuracy
     - Streaming ASR for 99.5% less memory usage
     - Real-time sample transcription
-  - **Qwen3-ASR** - Multilingual transcription with excellent Japanese, Chinese, Vietnamese support
-    - 30+ languages including East Asian, Southeast Asian, European, and more
-    - Both one-shot and streaming modes available
-    - Language hint support or automatic detection
+  - **Cohere Transcribe 2.0 Nano** - 14 languages (including Arabic, Japanese, Chinese, Korean, Vietnamese), with language detection
 - **VAD (Voice Activity Detection)** - Detect speech segments in audio
 - **Speaker Diarization** - Identify and label different speakers in audio
 
@@ -84,102 +81,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 This is ideal for meeting transcription apps, voice assistants, and other real-time scenarios where writing to temporary files adds unnecessary overhead.
-
-### Multilingual ASR with Qwen3 (Japanese, Chinese, Vietnamese, etc.)
-
-Qwen3-ASR provides excellent multilingual support, especially for East Asian and Southeast Asian languages. Perfect for applications that need Japanese, Chinese, Vietnamese, or Korean transcription.
-
-#### Supported Languages
-
-**East Asian:** Japanese, Chinese (Mandarin), Cantonese, Korean
-**Southeast Asian:** Vietnamese, Indonesian, Malay, Thai, Filipino
-**European:** English, French, German, Spanish, Portuguese, Italian, Dutch, Swedish, Danish, Finnish, Polish, Czech, Greek, Hungarian, Romanian
-**Other:** Russian, Arabic, Hindi, Turkish, Persian, Macedonian
-
-#### Basic Usage
-
-```rust
-use fluidaudio_rs::FluidAudio;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let audio = FluidAudio::new()?;
-
-    // Initialize Qwen3-ASR
-    audio.init_qwen3_asr()?;
-
-    // Transcribe Japanese audio with language hint
-    let result = audio.qwen3_transcribe_file("japanese_meeting.wav", Some("ja"))?;
-    println!("Japanese: {}", result.text);
-
-    // Transcribe with automatic language detection
-    let result = audio.qwen3_transcribe_file("multilingual_audio.wav", None)?;
-    println!("Auto-detected: {}", result.text);
-
-    Ok(())
-}
-```
-
-#### Real-Time Samples (Japanese/Chinese/etc.)
-
-```rust
-use fluidaudio_rs::FluidAudio;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let audio = FluidAudio::new()?;
-    audio.init_qwen3_asr()?;
-
-    // Audio samples from microphone (Japanese speaker)
-    let samples: Vec<f32> = capture_japanese_audio();
-
-    // Transcribe with language hint
-    let result = audio.qwen3_transcribe_samples(&samples, Some("Japanese"))?;
-    println!("日本語: {}", result.text);
-
-    Ok(())
-}
-```
-
-#### Streaming Mode (Real-Time EN↔JP Translation Use Case)
-
-For real-time meeting translation or live transcription:
-
-```rust
-use fluidaudio_rs::FluidAudio;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let audio = FluidAudio::new()?;
-    audio.init_qwen3_streaming()?;
-
-    // Start streaming session for Japanese
-    // Parameters: language, min_audio_secs, chunk_secs, max_audio_secs
-    audio.qwen3_streaming_start(Some("ja"), 1.0, 2.0, 30.0)?;
-
-    // Feed audio chunks as they arrive from microphone
-    loop {
-        let chunk: Vec<f32> = capture_audio_chunk(); // From mic
-
-        // Get partial transcription if ready
-        if let Some(partial_text) = audio.qwen3_streaming_feed(&chunk)? {
-            println!("Partial (JP): {}", partial_text);
-            // Translate partial_text to English here...
-        }
-
-        if meeting_ended {
-            break;
-        }
-    }
-
-    // Get final complete transcription
-    let final_text = audio.qwen3_streaming_finish()?;
-    println!("Final (JP): {}", final_text);
-
-    Ok(())
-}
-```
-
-**Language Codes:** Use ISO 639-1 codes (`"ja"`, `"zh"`, `"vi"`, `"ko"`) or English names (`"Japanese"`, `"Chinese"`, `"Vietnamese"`, `"Korean"`).
-
-**System Requirements:** Qwen3-ASR requires macOS 15+ or iOS 18+ (uses Apple's latest CoreML stateful models).
 
 ### Streaming ASR (Memory-Efficient)
 
@@ -290,9 +191,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Cohere Transcribe 2.0 Nano
+
+Loads from a local copy of the `q8/` folder of
+[FluidInference/cohere-transcribe-2.0-nano-coreml](https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml)
+and never downloads it.
+
+```rust
+use fluidaudio_rs::{CohereTranscriptMode, FluidAudio};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let audio = FluidAudio::new()?;
+    audio.init_cohere("/path/to/cohere-transcribe-2.0-nano-coreml/q8")?;
+
+    // Name the language (en, de, es, fr, it, pt, nl, pl, el, ar, ja, zh, ko, vi)...
+    let ja = audio.transcribe_cohere_file("japanese.wav", Some("ja"), CohereTranscriptMode::Verbatim)?;
+    println!("{ja}");
+
+    // ...or pass None to let the model detect it. 16 kHz mono samples work too.
+    let samples: Vec<f32> = vec![0.0; 16_000];
+    let any = audio.transcribe_cohere_samples(&samples, None, CohereTranscriptMode::Clean)?;
+    println!("{any}");
+
+    Ok(())
+}
+```
+
 ## Model Loading
 
 First initialization downloads and compiles ML models (~500MB total). This can take 20-30 seconds as Apple's Neural Engine compiles the models. Subsequent loads use cached compilations (~1 second).
+
+## Console Output
+
+The bridge writes its diagnostics (for example `Transcribe error: ...`) to stderr, so a program can stream WAV bytes, transcripts or JSON on stdout. Apple's Core ML runtime prints its own lines, such as `E5RT encountered an STL exception ...`, and these can reach stdout during diarization teardown and between streaming ASR calls, sometimes after the call has returned. If stdout must carry only your data, keep a duplicate of fd 1 for that data and point fd 1 at stderr before creating `FluidAudio`:
+
+```rust
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::FromRawFd;
+
+// Requires the `libc` crate. Do this once, before any FluidAudio call.
+let mut data_out = unsafe { File::from_raw_fd(libc::dup(1)) };
+unsafe { libc::dup2(2, 1) };
+// Anything printed to fd 1 from here on, including Core ML's lines, goes to stderr.
+data_out.write_all(b"your WAV bytes or JSON")?;
+```
 
 ## Platform Support
 

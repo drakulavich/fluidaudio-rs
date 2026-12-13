@@ -38,7 +38,10 @@ use std::path::Path;
 use thiserror::Error;
 
 // Re-export FFI types
-pub use ffi::{AsrResult, DiarizationSegment, SystemInfo, VadFrame};
+pub use ffi::{
+    AsrResult, AsrWordTiming, DiarizationSegment, DiarizeCancelToken, DiarizeEvent, DiarizeOutcome,
+    DiarizeProgress, SystemInfo, VadFrame,
+};
 
 /// Errors that can occur when using FluidAudio
 #[derive(Error, Debug)]
@@ -55,6 +58,13 @@ pub enum FluidAudioError {
     #[error("Audio file not found: {0}")]
     FileNotFound(String),
 
+    /// A model asset was absent and [`set_offline_mode`] blocked fetching it.
+    /// Distinct from [`Self::FileNotFound`], which is about the caller's own
+    /// audio input: this one is fixed by staging the asset, not by pointing
+    /// somewhere else.
+    #[error("Model assets unavailable while offline: {0}")]
+    AssetsUnavailable(String),
+
     #[error("Swift bridge error: {0}")]
     BridgeError(String),
 }
@@ -63,6 +73,82 @@ impl From<String> for FluidAudioError {
     fn from(s: String) -> Self {
         FluidAudioError::BridgeError(s)
     }
+}
+
+impl From<ffi::KokoroError> for FluidAudioError {
+    fn from(e: ffi::KokoroError) -> Self {
+        match e.failure {
+            ffi::KokoroFailure::NotInitialized => FluidAudioError::NotInitialized(e.message),
+            ffi::KokoroFailure::AssetsUnavailable => FluidAudioError::AssetsUnavailable(e.message),
+            ffi::KokoroFailure::Failed => FluidAudioError::BridgeError(e.message),
+        }
+    }
+}
+
+impl From<ffi::CohereError> for FluidAudioError {
+    fn from(e: ffi::CohereError) -> Self {
+        match e.failure {
+            ffi::CohereFailure::NotInitialized => FluidAudioError::NotInitialized(e.message),
+            ffi::CohereFailure::InvalidArgument => FluidAudioError::BridgeError(e.message),
+            ffi::CohereFailure::Failed => FluidAudioError::TranscriptionFailed(e.message),
+        }
+    }
+}
+
+/// Transcript style of Cohere Transcribe 2.0 Nano.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CohereTranscriptMode {
+    Verbatim,
+    Clean,
+}
+
+impl CohereTranscriptMode {
+    fn ffi_code(self) -> i32 {
+        match self {
+            CohereTranscriptMode::Verbatim => 0,
+            CohereTranscriptMode::Clean => 1,
+        }
+    }
+}
+
+/// Turn FluidAudio's offline-only enforcement on or off, process-wide.
+///
+/// With it on, `ModelHub.download`, `fetchFile`, `fetchWithAuth`, the HF tree
+/// walk and `loadModels`' retry-with-redownload fallback all fail instead of
+/// reaching HuggingFace; a Kokoro call that needed one of them comes back as
+/// [`FluidAudioError::AssetsUnavailable`]. Upstream reads the flag per request,
+/// so set it before touching any loader — flipping it mid-download only stops
+/// the next one.
+///
+/// # Why this is two mechanisms
+///
+/// Upstream's flag alone leaves a hole: at FluidAudio 0.15.7 `AssetDownloader`
+/// uses the shared session and consults no flag, so `ensureVoicePack`,
+/// `ensureEnglishLexicon`, `ensureMandarinG2P`, `ensureMandarinJiebaHmm` and
+/// `ensureMandarinG2pw` would still reach the network. They all build their URLs
+/// through `ModelRegistry.resolveModel`, so this also repoints
+/// `ModelRegistry.baseURL` at an unresolvable scheme — see
+/// [`model_registry_base_url`] — which fails them locally and instantly. Each is
+/// best-effort upstream, so they degrade to dict-only Mandarin / BART-only
+/// English rather than erroring.
+///
+/// Enforcement is not a substitute for having the assets: an application still
+/// has to stage what it needs. This only guarantees that a gap surfaces as a
+/// failure instead of as a download.
+pub fn set_offline_mode(enabled: bool) {
+    ffi::set_offline_mode(enabled)
+}
+
+/// Current state of the process-global offline flag.
+pub fn offline_mode() -> bool {
+    ffi::offline_mode()
+}
+
+/// The registry base every FluidAudio download URL is built from — HuggingFace
+/// unless a mirror was configured, and an unresolvable scheme while
+/// [`set_offline_mode`] is on.
+pub fn model_registry_base_url() -> String {
+    ffi::model_registry_base_url()
 }
 
 /// CoreML compute-unit preset for the Kokoro TTS pipeline.
@@ -93,6 +179,54 @@ impl KokoroComputeUnits {
             Self::AllAne => "all-ane",
             Self::CpuAndGpu => "cpu-and-gpu",
             Self::CpuOnly => "cpu-only",
+        }
+    }
+}
+
+/// CoreML compute units the Sortformer diarization model is loaded on.
+///
+/// Unlike [`KokoroComputeUnits`] these are plain `MLComputeUnits` values, not a
+/// FluidAudio preset — the binding loads the `MLModel` itself, so it sets the
+/// configuration directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiarizeComputeUnits {
+    /// `MLComputeUnits.all` — CoreML picks per operation, Neural Engine included.
+    #[default]
+    All,
+    /// `.cpuAndNeuralEngine`, excluding the GPU.
+    CpuAndAne,
+    /// `.cpuAndGPU` — skips the ANE entirely, and with it the ~105 s first-load
+    /// ANE program compile.
+    CpuAndGpu,
+    /// `.cpuOnly`. Roughly 4x slower than `.all` on Apple Silicon.
+    CpuOnly,
+}
+
+impl DiarizeComputeUnits {
+    /// Canonical kebab-case name, as the Swift side parses it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::CpuAndAne => "cpu-and-ane",
+            Self::CpuAndGpu => "cpu-and-gpu",
+            Self::CpuOnly => "cpu-only",
+        }
+    }
+}
+
+impl std::str::FromStr for DiarizeComputeUnits {
+    type Err = FluidAudioError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "cpu-and-ane" | "ane" | "neural-engine" => Ok(Self::CpuAndAne),
+            "cpu-and-gpu" | "cpuandgpu" | "gpu" => Ok(Self::CpuAndGpu),
+            "cpu-only" | "cpu" | "cpuonly" => Ok(Self::CpuOnly),
+            other => Err(FluidAudioError::BridgeError(format!(
+                "unknown diarization compute-units preset '{other}' \
+                 (expected: all, cpu-and-ane, cpu-and-gpu, cpu-only)"
+            ))),
         }
     }
 }
@@ -143,8 +277,8 @@ impl FluidAudio {
     ///
     /// **Not** rooted, and still written to the platform defaults:
     ///
-    /// * VAD, offline diarization and Qwen3 ASR — upstream accepts a directory for each, but
-    ///   this bridge does not pass one yet.
+    /// * VAD and offline diarization — upstream accepts a directory for each, but this bridge
+    ///   does not pass one yet.
     /// * English Kokoro G2P assets. `KokoroAneManager` passes `nil` for these deliberately:
     ///   `G2PModel.shared` is a singleton pinned to `~/.cache/fluidaudio/Models/kokoro`, and
     ///   honouring a custom directory would download to a path it cannot read. Mandarin does not
@@ -222,6 +356,46 @@ impl FluidAudio {
     pub fn transcribe_samples(&self, samples: &[f32]) -> Result<AsrResult, FluidAudioError> {
         self.bridge
             .transcribe_samples(samples)
+            .map_err(FluidAudioError::from)
+    }
+
+    /// Transcribe an audio file, keeping the per-word timings the TDT decoder
+    /// already computes and [`transcribe_file`](Self::transcribe_file) drops.
+    ///
+    /// Words are grouped from the model's token timings by FluidAudio's own
+    /// `buildWordTimings`, so boundaries match the library's semantics rather
+    /// than a reimplementation of them. Same decode, same text — this costs one
+    /// extra marshalling pass, not another inference.
+    ///
+    /// # Returns
+    /// * `(AsrResult, Vec<AsrWordTiming>)` — the usual result plus one entry per
+    ///   word. The vector is empty when the model reported no token timings.
+    pub fn transcribe_file_with_words<P: AsRef<Path>>(
+        &self,
+        path: P,
+    ) -> Result<(AsrResult, Vec<AsrWordTiming>), FluidAudioError> {
+        let path_str = path.as_ref().to_string_lossy();
+
+        if !path.as_ref().exists() {
+            return Err(FluidAudioError::FileNotFound(path_str.to_string()));
+        }
+
+        self.bridge
+            .transcribe_file_with_words(&path_str)
+            .map_err(FluidAudioError::from)
+    }
+
+    /// [`transcribe_samples`](Self::transcribe_samples) with word timings; see
+    /// [`transcribe_file_with_words`](Self::transcribe_file_with_words).
+    ///
+    /// Times are relative to the samples handed in, so a caller feeding slices
+    /// of a longer file owns the offset back onto the file's clock.
+    pub fn transcribe_samples_with_words(
+        &self,
+        samples: &[f32],
+    ) -> Result<(AsrResult, Vec<AsrWordTiming>), FluidAudioError> {
+        self.bridge
+            .transcribe_samples_with_words(samples)
             .map_err(FluidAudioError::from)
     }
 
@@ -465,6 +639,47 @@ impl FluidAudio {
             .map_err(FluidAudioError::from)
     }
 
+    /// [`Self::diarize_file_with_models`] with progress reporting, cancellation and a
+    /// choice of compute units.
+    ///
+    /// `observer` fires from the diarizer's own thread while this one is parked, which
+    /// is what makes a caller-side stall detector possible.
+    /// [`DiarizeEvent::ModelReady`] arrives exactly once, after the `MLModel` load —
+    /// cold, the ~105 s ANE program compile, and not interruptible — and before any
+    /// audio is read. [`DiarizeEvent::Progress`] then fires once per processed chunk,
+    /// roughly 11/s on `.all` and 3/s on `.cpuOnly`. The gap between the two covers
+    /// reading and resampling the whole file, so it grows with the audio while the load
+    /// ahead of it does not: budget them separately.
+    ///
+    /// Cancelling via `cancel` returns [`DiarizeOutcome::Cancelled`] rather than an
+    /// error: the caller asked for it, so it is not a failure.
+    pub fn diarize_file_with_models_controlled<P: AsRef<Path>, Q: AsRef<Path>>(
+        &self,
+        audio: P,
+        model_path: Q,
+        compute_units: DiarizeComputeUnits,
+        cancel: Option<&DiarizeCancelToken>,
+        observer: Option<&mut (dyn FnMut(DiarizeEvent) + Send)>,
+    ) -> Result<DiarizeOutcome, FluidAudioError> {
+        let audio_str = audio.as_ref().to_string_lossy();
+        if !audio.as_ref().exists() {
+            return Err(FluidAudioError::FileNotFound(audio_str.to_string()));
+        }
+        let model_str = model_path.as_ref().to_string_lossy();
+        if !model_path.as_ref().exists() {
+            return Err(FluidAudioError::FileNotFound(model_str.to_string()));
+        }
+        self.bridge
+            .diarize_file_with_models_controlled(
+                &audio_str,
+                &model_str,
+                compute_units.as_str(),
+                cancel,
+                observer,
+            )
+            .map_err(FluidAudioError::from)
+    }
+
     /// Pre-compile the Sortformer `.mlpackage` and warm it, so the first real
     /// diarization is fast. The compiled `.mlmodelc` is written to a writable
     /// per-user cache directory (keyed by a fingerprint of the model — its path,
@@ -580,243 +795,106 @@ impl FluidAudio {
             .map_err(FluidAudioError::from)
     }
 
+    /// [`Self::synthesize_kokoro`] one step earlier in the chain: the raw fp32
+    /// samples and their rate (24 kHz), before FluidAudio's WAV wrapper.
+    ///
+    /// Since FluidAudio 0.15.7 that wrapper no longer peak-normalizes any
+    /// variant, so both paths carry the model's native level; this one keeps
+    /// the audio in f32 instead of 16-bit PCM. Samples can exceed ±1.0; a
+    /// caller writing them to a fixed-point format has to clamp.
+    ///
+    /// # Returns
+    /// * `(Vec<f32>, u32)` - mono samples and their sample rate
+    pub fn synthesize_kokoro_samples(
+        &self,
+        text: &str,
+        voice: &str,
+        speed: f32,
+    ) -> Result<(Vec<f32>, u32), FluidAudioError> {
+        self.bridge
+            .kokoro_synthesize_samples(text, voice, speed)
+            .map_err(FluidAudioError::from)
+    }
+
     /// Check if Kokoro TTS is initialized and ready.
     pub fn is_kokoro_available(&self) -> bool {
         self.bridge.is_kokoro_available()
     }
 
-    // ========== Qwen3 ASR Methods ==========
-
-    /// Initialize Qwen3-ASR for multilingual transcription (Japanese, Chinese, Vietnamese, etc.)
+    /// Install (or clear) caller-supplied English pronunciation overrides —
+    /// FluidAudio's `KokoroAneManager.setEnglishCustomLexicon(_:)`.
     ///
-    /// Qwen3-ASR supports 30+ languages with high accuracy for non-European languages.
-    /// Requires macOS 15+ or iOS 18+.
-    ///
-    /// # Supported Languages
-    /// - East Asian: Japanese, Chinese, Cantonese, Korean
-    /// - Southeast Asian: Vietnamese, Indonesian, Malay, Thai, Filipino
-    /// - European: English, French, German, Spanish, Portuguese, Italian, Dutch, etc.
-    /// - Other: Russian, Arabic, Hindi, Turkish, Persian, and more
-    ///
-    /// # Example
-    /// ```rust,no_run
-    /// use fluidaudio_rs::FluidAudio;
-    ///
-    /// fn main() -> Result<(), Box<dyn std::error::Error>> {
-    ///     let audio = FluidAudio::new()?;
-    ///
-    ///     // Initialize Qwen3 ASR
-    ///     audio.init_qwen3_asr()?;
-    ///
-    ///     // Transcribe Japanese audio
-    ///     let result = audio.qwen3_transcribe_file("japanese_audio.wav", Some("ja"))?;
-    ///     println!("Japanese: {}", result.text);
-    ///
-    ///     // Or automatic language detection
-    ///     let result = audio.qwen3_transcribe_file("audio.wav", None)?;
-    ///     println!("Text: {}", result.text);
-    ///
-    ///     Ok(())
-    /// }
-    /// ```
-    pub fn init_qwen3_asr(&self) -> Result<(), FluidAudioError> {
-        self.bridge
-            .initialize_qwen3_asr()
-            .map_err(FluidAudioError::from)
-    }
-
-    /// Transcribe audio samples using Qwen3-ASR
-    ///
-    /// # Arguments
-    /// * `samples` - Slice of f32 audio samples (16kHz mono, normalized to -1.0 to 1.0)
-    /// * `language` - Optional language code (e.g., "ja" for Japanese, "zh" for Chinese).
-    ///                Pass None for automatic language detection.
-    ///
-    /// # Language Codes
-    /// Use ISO 639-1 codes or English names:
-    /// - Japanese: "ja" or "Japanese"
-    /// - Chinese: "zh" or "Chinese"
-    /// - Vietnamese: "vi" or "Vietnamese"
-    /// - Korean: "ko" or "Korean"
-    /// - English: "en" or "English"
-    /// - And many more (see init_qwen3_asr documentation)
-    ///
-    /// # Example
-    /// ```rust,no_run
-    /// use fluidaudio_rs::FluidAudio;
-    ///
-    /// fn main() -> Result<(), Box<dyn std::error::Error>> {
-    ///     let audio = FluidAudio::new()?;
-    ///     audio.init_qwen3_asr()?;
-    ///
-    ///     // Japanese audio samples
-    ///     let samples: Vec<f32> = vec![0.0; 16000]; // 1 second
-    ///
-    ///     let result = audio.qwen3_transcribe_samples(&samples, Some("ja"))?;
-    ///     println!("Japanese text: {}", result.text);
-    ///
-    ///     Ok(())
-    /// }
-    /// ```
-    pub fn qwen3_transcribe_samples(
+    /// Entries are `(word, IPA)` pairs, e.g. `("JSON", "ˈdʒeɪsən")`. An empty
+    /// slice clears the table. Call after [`init_kokoro`](Self::init_kokoro);
+    /// before it, this returns an error. Only the English KokoroAne variant
+    /// reads it; Mandarin has its own hook.
+    pub fn set_kokoro_english_lexicon(
         &self,
-        samples: &[f32],
-        language: Option<&str>,
-    ) -> Result<AsrResult, FluidAudioError> {
+        entries: &[(&str, &str)],
+    ) -> Result<(), FluidAudioError> {
         self.bridge
-            .qwen3_transcribe_samples(samples, language)
+            .set_kokoro_english_lexicon(entries)
             .map_err(FluidAudioError::from)
     }
 
-    /// Transcribe an audio file using Qwen3-ASR
+    // ========== Cohere Transcribe 2.0 Nano ==========
+
+    /// Loads Cohere Transcribe 2.0 Nano from a local directory holding the contents of
+    /// huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml `q8/` (encoder, decoder, vocab).
+    /// Never downloads: a missing or incomplete dir is an error naming the dir.
     ///
-    /// # Arguments
-    /// * `path` - Path to the audio file (WAV, M4A, MP3, etc.)
-    /// * `language` - Optional language code (e.g., "ja", "zh", "vi"). None for auto-detect.
+    /// Encoder and decoder run on FluidAudio's default compute units (Neural Engine).
+    pub fn init_cohere<P: AsRef<Path>>(&self, model_dir: P) -> Result<(), FluidAudioError> {
+        let dir = model_dir.as_ref();
+        let dir_str = dir.to_str().ok_or_else(|| {
+            FluidAudioError::BridgeError(format!(
+                "Cohere model dir {} is not valid UTF-8",
+                dir.display()
+            ))
+        })?;
+        self.bridge
+            .initialize_cohere(dir_str)
+            .map_err(FluidAudioError::from)
+    }
+
+    /// Check if Cohere Transcribe is loaded and ready.
+    pub fn is_cohere_available(&self) -> bool {
+        self.bridge.is_cohere_available()
+    }
+
+    /// Transcribe an audio file (any format and rate AVFoundation reads; resampled to 16 kHz mono).
     ///
-    /// # Returns
-    /// * `AsrResult` containing the transcribed text and metadata
-    ///
-    /// # Example
-    /// ```rust,no_run
-    /// use fluidaudio_rs::FluidAudio;
-    ///
-    /// fn main() -> Result<(), Box<dyn std::error::Error>> {
-    ///     let audio = FluidAudio::new()?;
-    ///     audio.init_qwen3_asr()?;
-    ///
-    ///     // Transcribe with explicit language hint
-    ///     let result = audio.qwen3_transcribe_file("meeting.wav", Some("Japanese"))?;
-    ///     println!("Text: {}", result.text);
-    ///     println!("RTFx: {:.2}x", result.rtfx);
-    ///
-    ///     Ok(())
-    /// }
-    /// ```
-    pub fn qwen3_transcribe_file<P: AsRef<Path>>(
+    /// `language`: ISO 639-1 code (en, de, es, fr, it, pt, nl, pl, el, ar, ja, zh, ko, vi) or None to let the model detect.
+    /// Any other code is an error that names the code; it never falls back silently.
+    pub fn transcribe_cohere_file<P: AsRef<Path>>(
         &self,
         path: P,
         language: Option<&str>,
-    ) -> Result<AsrResult, FluidAudioError> {
-        let path_str = path.as_ref().to_string_lossy();
-
-        if !path.as_ref().exists() {
+        mode: CohereTranscriptMode,
+    ) -> Result<String, FluidAudioError> {
+        let path = path.as_ref();
+        let path_str = path.to_str().ok_or_else(|| {
+            FluidAudioError::BridgeError(format!("path {} is not valid UTF-8", path.display()))
+        })?;
+        if !path.exists() {
             return Err(FluidAudioError::FileNotFound(path_str.to_string()));
         }
-
         self.bridge
-            .qwen3_transcribe_file(&path_str, language)
+            .cohere_transcribe_file(path_str, language, mode.ffi_code())
             .map_err(FluidAudioError::from)
     }
 
-    /// Check if Qwen3-ASR is initialized and ready
-    pub fn is_qwen3_asr_available(&self) -> bool {
-        self.bridge.is_qwen3_asr_available()
-    }
-
-    // ========== Qwen3 Streaming Methods ==========
-
-    /// Initialize Qwen3 Streaming ASR for real-time multilingual transcription
-    ///
-    /// Streaming mode provides incremental transcription results as audio is fed.
-    /// Ideal for real-time applications like meeting transcription or live captions.
-    ///
-    /// # Example
-    /// ```rust,no_run
-    /// use fluidaudio_rs::FluidAudio;
-    ///
-    /// fn main() -> Result<(), Box<dyn std::error::Error>> {
-    ///     let audio = FluidAudio::new()?;
-    ///
-    ///     // Initialize Qwen3 streaming
-    ///     audio.init_qwen3_streaming()?;
-    ///
-    ///     // Start session with Japanese language
-    ///     audio.qwen3_streaming_start(Some("ja"), 1.0, 2.0, 30.0)?;
-    ///
-    ///     // Feed audio chunks
-    ///     loop {
-    ///         let chunk: Vec<f32> = capture_audio_chunk();
-    ///
-    ///         if let Some(partial) = audio.qwen3_streaming_feed(&chunk)? {
-    ///             println!("Partial: {}", partial);
-    ///         }
-    ///
-    ///         if done { break; }
-    ///     }
-    ///
-    ///     // Get final result
-    ///     let final_text = audio.qwen3_streaming_finish()?;
-    ///     println!("Final: {}", final_text);
-    ///
-    ///     Ok(())
-    /// }
-    /// ```
-    pub fn init_qwen3_streaming(&self) -> Result<(), FluidAudioError> {
-        self.bridge
-            .initialize_qwen3_streaming()
-            .map_err(FluidAudioError::from)
-    }
-
-    /// Start a Qwen3 streaming session
-    ///
-    /// # Arguments
-    /// * `language` - Optional language code (e.g., "ja", "zh"). None for auto-detect.
-    /// * `min_audio_seconds` - Minimum audio duration before first transcription (default: 1.0)
-    /// * `chunk_seconds` - How often to re-transcribe (default: 2.0)
-    /// * `max_audio_seconds` - Maximum audio to accumulate (default: 30.0)
-    ///
-    /// Call this before feeding audio chunks. The streaming engine will provide
-    /// partial results as configured by the timing parameters.
-    pub fn qwen3_streaming_start(
+    /// Transcribe 16 kHz mono f32 samples. `language` and errors as in
+    /// [`transcribe_cohere_file`](Self::transcribe_cohere_file).
+    pub fn transcribe_cohere_samples(
         &self,
+        samples: &[f32],
         language: Option<&str>,
-        min_audio_seconds: f64,
-        chunk_seconds: f64,
-        max_audio_seconds: f64,
-    ) -> Result<(), FluidAudioError> {
+        mode: CohereTranscriptMode,
+    ) -> Result<String, FluidAudioError> {
         self.bridge
-            .qwen3_streaming_start(
-                language,
-                min_audio_seconds,
-                chunk_seconds,
-                max_audio_seconds,
-            )
+            .cohere_transcribe_samples(samples, language, mode.ffi_code())
             .map_err(FluidAudioError::from)
-    }
-
-    /// Feed audio samples to Qwen3 streaming session
-    ///
-    /// # Arguments
-    /// * `samples` - Slice of f32 audio samples (16kHz mono, normalized to -1.0 to 1.0)
-    ///
-    /// # Returns
-    /// * `Option<String>` - Partial transcript if enough audio has been accumulated, None otherwise
-    ///
-    /// Call this repeatedly as audio chunks become available. The engine will return
-    /// partial transcripts according to the configuration set in `qwen3_streaming_start`.
-    pub fn qwen3_streaming_feed(&self, samples: &[f32]) -> Result<Option<String>, FluidAudioError> {
-        self.bridge
-            .qwen3_streaming_feed(samples)
-            .map_err(FluidAudioError::from)
-    }
-
-    /// Finish Qwen3 streaming session and get final transcription
-    ///
-    /// # Returns
-    /// * `String` - Complete transcription of all audio fed to the session
-    ///
-    /// This finalizes the session and returns the final transcript. After calling
-    /// this, you must call `qwen3_streaming_start()` again to start a new session.
-    pub fn qwen3_streaming_finish(&self) -> Result<String, FluidAudioError> {
-        self.bridge
-            .qwen3_streaming_finish()
-            .map_err(FluidAudioError::from)
-    }
-
-    /// Check if Qwen3 streaming is initialized and ready
-    pub fn is_qwen3_streaming_available(&self) -> bool {
-        self.bridge.is_qwen3_streaming_available()
     }
 
     // ========== System Info ==========
@@ -833,7 +911,7 @@ impl FluidAudio {
 
     /// Check if running on an Intel Mac (x86_64).
     ///
-    /// Local Apple-Silicon-only models (Parakeet, Qwen3, CoreML TTS) will fail
+    /// Local Apple-Silicon-only models (Parakeet, CoreML TTS) will fail
     /// to load on Intel Macs. Apps can use this to gate UI selection of those
     /// models and steer Intel users to cloud transcription instead.
     pub fn is_intel_mac(&self) -> bool {
