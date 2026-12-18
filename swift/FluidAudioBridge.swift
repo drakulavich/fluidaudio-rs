@@ -65,7 +65,7 @@ class FluidAudioBridgeInternal {
 
         Task {
             do {
-                let models = try await AsrModels.downloadAndLoad(to: self.asrModelsDirectory)
+                let models = try await AsrModels.downloadAndLoad(to: self.asrModelsDirectory, encoderPrecision: .int8V2)
                 self.asrModels = models
 
                 let manager = AsrManager()
@@ -635,7 +635,7 @@ class FluidAudioBridgeInternal {
 
         Task {
             do {
-                let models = try await AsrModels.downloadAndLoad(to: self.asrModelsDirectory)
+                let models = try await AsrModels.downloadAndLoad(to: self.asrModelsDirectory, encoderPrecision: .int8V2)
                 self.asrModels = models
 
                 let manager = SlidingWindowAsrManager(config: .streaming)
