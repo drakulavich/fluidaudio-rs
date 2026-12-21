@@ -50,9 +50,13 @@ class FluidAudioBridgeInternal {
     /// takes the base and appends the repo folder itself. Handing ASR a base makes
     /// `DownloadUtils` write into its parent, one level above where the caller asked. Derive the
     /// folder name from the library's own default so an upstream rename cannot desync it.
+    private static var measureUltra: Bool {
+        ProcessInfo.processInfo.environment["KESHA_MEASURE_ASR_VERSION"] == "ultra"
+    }
+
     private var asrModelsDirectory: URL? {
         modelsRoot?.appendingPathComponent(
-            AsrModels.defaultCacheDirectory().lastPathComponent, isDirectory: true)
+            AsrModels.defaultCacheDirectory(for: Self.measureUltra ? .ultra : .v3).lastPathComponent, isDirectory: true)
     }
 
     init(modelsRoot: URL? = nil) {
@@ -65,7 +69,7 @@ class FluidAudioBridgeInternal {
 
         Task {
             do {
-                let models = try await AsrModels.downloadAndLoad(to: self.asrModelsDirectory, encoderPrecision: .int8V2)
+                let models = try await AsrModels.downloadAndLoad(to: self.asrModelsDirectory, version: Self.measureUltra ? .ultra : .v3, encoderPrecision: Self.measureUltra ? .int8 : .int8V2)
                 self.asrModels = models
 
                 let manager = AsrManager()
@@ -635,7 +639,7 @@ class FluidAudioBridgeInternal {
 
         Task {
             do {
-                let models = try await AsrModels.downloadAndLoad(to: self.asrModelsDirectory, encoderPrecision: .int8V2)
+                let models = try await AsrModels.downloadAndLoad(to: self.asrModelsDirectory, version: Self.measureUltra ? .ultra : .v3, encoderPrecision: Self.measureUltra ? .int8 : .int8V2)
                 self.asrModels = models
 
                 let manager = SlidingWindowAsrManager(config: .streaming)
